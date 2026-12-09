@@ -1,0 +1,809 @@
+#pragma once
+
+#include "llama-batch.h"
+#include "llama-graph.h"
+#include "llama-kv-cells.h"
+#include "llama-memory.h"
+#include "ggml-oasiskv.h"
+
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct llama_cparams;
+struct llama_hparams;
+struct llama_model;
+struct llama_context;
+
+//
+// llama_kv_cache
+//
+
+class llama_kv_cache : public llama_memory_i {
+public:
+    struct stream_copy_info {
+        bool empty() const {
+            assert(ssrc.size() == sdst.size());
+            return ssrc.empty();
+        }
+
+        std::vector<uint32_t> ssrc;
+        std::vector<uint32_t> sdst;
+    };
+
+    // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
+    //   KV cells. for example, cell indices for each token, such that: token[i] -> goes to cells[idxs[i]]
+    struct slot_info {
+        // data for ggml_set_rows
+        using idx_vec_t = std::vector<uint32_t>;
+
+        // number of streams: ns = s1 - s0 + 1
+        uint32_t s0;
+        uint32_t s1;
+
+        std::vector<llama_seq_id> strm; // [ns]
+        std::vector<idx_vec_t>    idxs; // [ns]
+
+        uint32_t head() const {
+            GGML_ASSERT(idxs.size() == 1);
+            GGML_ASSERT(!idxs[0].empty());
+
+            return idxs[0][0];
+        }
+
+        void resize(size_t n) {
+            strm.resize(n);
+            idxs.resize(n);
+        }
+
+        size_t size() const {
+            GGML_ASSERT(idxs.size() == strm.size());
+            GGML_ASSERT(!idxs.empty());
+
+            return idxs[0].size();
+        }
+
+        size_t n_stream() const {
+            return strm.size();
+        }
+
+        bool empty() const {
+            return idxs.empty();
+        }
+
+        void clear() {
+            idxs.clear();
+        }
+
+        // check if indices are contiguous starting from head()
+        bool is_contiguous() const {
+            if (idxs.empty() || idxs[0].empty()) {
+                return true;
+            }
+            if (idxs.size() > 1) {
+                return false;
+            }
+            const uint32_t h = idxs[0][0];
+            for (size_t i = 0; i < idxs[0].size(); ++i) {
+                if (idxs[0][i] != h + i) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    using slot_info_vec_t = std::vector<slot_info>;
+
+    // TODO: refactor the memory instances to not depend on `llama_model`
+    //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
+    //       likely through `struct llama_memory_params`
+    llama_kv_cache(
+            const llama_model & model,
+                         bool   no_alloc,
+          const llama_hparams & hparams,
+                    ggml_type   type_k,
+                    ggml_type   type_v,
+                         bool   v_trans,
+                         bool   offload,
+                         bool   unified,
+                     uint32_t   kv_size,
+                     uint32_t   n_seq_max,
+                     uint32_t   n_swa,
+               llama_swa_type   swa_type,
+               llama_memory_t   mem_other,
+        const layer_filter_cb & filter,
+        const  layer_reuse_cb & reuse,
+        const  layer_share_cb & share,
+        // a model can hold more than one cache, so the tensor names have to stay unique
+                 const char *   name_tag = "",
+        // lightning indexer keys are rotated with the indexer RoPE parameters
+                       bool   is_indexer = false,
+        // OasisKV sparse GPU hot-slab + pinned host INT8 offload (default: disabled)
+        const llama_oasiskv_params & oasiskv = {});
+
+    ~llama_kv_cache();
+
+    //
+    // llama_memory_i
+    //
+
+    llama_memory_context_ptr init_batch(
+            llama_batch_allocr & balloc,
+            uint32_t n_ubatch,
+            bool embd_all) override;
+
+    llama_memory_context_ptr init_full() override;
+
+    llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+
+    bool get_can_shift() const override;
+
+    void clear(bool data) override;
+
+    bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+    void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+
+    llama_pos seq_pos_min(llama_seq_id seq_id) const override;
+    llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    // state write/load
+
+    void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
+    void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    //
+    // llama_kv_cache specific API
+    //
+
+    uint32_t get_size()     const;
+    uint32_t get_n_seq_max() const;
+    uint32_t get_n_stream() const;
+
+    bool get_has_shift() const;
+
+    ggml_type type_k() const;
+    ggml_type type_v() const;
+
+    std::vector<uint32_t> get_layer_ids() const;
+    ggml_tensor * get_k_storage(int32_t il) const;
+
+    const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+
+    // The stream holding seq_id's cells.
+    uint32_t get_stream(llama_seq_id seq_id) const;
+
+    // state_read, plus the cells the restored tokens were placed in
+    // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
+    //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
+    //   sinfos_in : if set, the layout to use instead of searching. one entry per stream, cell count must match the blob
+    void state_read_sinfo(
+            llama_io_read_i & io,
+               llama_seq_id   seq_id,
+      llama_state_seq_flags   flags,
+            slot_info_vec_t * sinfos_out,
+      const slot_info_vec_t * sinfos_in);
+
+    // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
+    void state_clear(llama_seq_id seq_id);
+
+    //
+    // graph_build API
+    //
+
+    uint32_t get_n_kv(const slot_info & sinfo) const;
+
+    // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+    // the ubatch splits into n_slices groups of tokens with one sequence each
+    // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
+    // TODO: allow slices with coupled sequences
+    static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
+
+    // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
+    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+
+    // get views of the current state of the cache
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+
+    ggml_tensor * get_k_scale(int32_t il) const;
+    ggml_tensor * get_v_scale(int32_t il) const;
+
+    // store k_cur and v_cur in the cache based on the provided head location
+    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
+    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+
+    // OasisKV integration API (no-op when disabled)
+    bool    is_oasiskv_active() const override { return oasis_enabled; }
+    bool    is_oasis_enabled() const { return oasis_enabled; }
+    bool    is_oasis_qsa_enabled() const { return oasis_qsa_enabled; }
+    int32_t get_oasis_qsa_q_tile(int32_t start_pos = -1, int32_t n_tokens = 0) const;
+    bool    is_oasis_layer(int32_t il) const;
+    bool    is_oasis_shared_layer(int32_t il) const;
+    int32_t get_oasis_hot_kv_len() const { return oasis_hot_kv_len; }
+    bool    validate_oasis_batch(const llama_batch & batch) const;
+    bool    split_oasis_ubatches(llama_batch_allocr & balloc, uint32_t n_ubatch, std::vector<llama_ubatch> & out_ubatches, uint32_t n_rs_tail = 0, bool allow_verify = true) const;
+    void    set_oasis_batch_allow_verify(bool allow) const { oasis_batch_allow_verify = allow; }
+    bool    can_oasis_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+    bool    is_oasis_slot_poisoned(int32_t slot_id) const;
+    bool    is_oasis_decode_ubatch(const llama_ubatch & ubatch) const;
+    bool    is_oasis_verify_ubatch(const llama_ubatch & ubatch) const;
+    bool    can_reuse_oasis_graph(const llama_ubatch & ubatch, bool causal_attn, bool embeddings) const;
+    void    record_oasis_graph(const llama_ubatch & ubatch, int32_t mode, bool causal_attn) const;
+    void    set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const;
+    int32_t get_oasis_seq_start_pos(llama_seq_id sid, int32_t n_cur_tokens) const;
+    int32_t get_oasis_ubatch_start_pos(const llama_ubatch & ubatch) const;
+    void    set_oasis_ubatch_has_more(bool has_more) const { oasis_ubatch_has_more = has_more; }
+    void    commit_oasis_step() const;
+    // Free per-device prefill scratch (standard K/V + causal mask; QSA K/V page cache, tile mask,
+    // kv_rows, scores/top-k) once a prompt's final chunk has committed and the next ubatch is a
+    // decode/MTP-verify step.
+    void    oasis_release_prefill_scratch_before(const llama_ubatch & ubatch) const;
+
+    ggml_tensor * get_oasis_hot_k(int32_t il) const;
+    ggml_tensor * get_oasis_hot_v(int32_t il) const;
+    ggml_tensor * get_oasis_hot_rel_pos(int32_t il) const;
+    void          build_oasis_decode_append(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask, ggml_tensor ** out_rel_pos) const;
+    ggml_tensor * build_oasis_decode_lookahead(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur) const;
+    void          build_oasis_verify_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask, ggml_tensor ** out_rel_pos) const;
+    ggml_tensor * build_oasis_verify_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
+    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
+    ggml_tensor * build_oasis_prefill_mask(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
+    ggml_tensor * build_oasis_prefill_rel_pos(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
+    ggml_tensor * build_oasis_prefill_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
+
+    // Native QSA (Path 2b) graph builders
+    void          build_oasis_qsa_pool_raw_mean(
+                      ggml_context * ctx, int32_t il, int32_t n_new_cap,
+                      ggml_tensor * k_raw, ggml_tensor * inp_pos,
+                      ggml_tensor ** out_pooled_raw, ggml_tensor ** out_new_pool_pos) const;
+    void          build_oasis_qsa_decode_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * pooled_new, ggml_tensor * q_idx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask) const;
+    void          build_oasis_qsa_verify_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * pooled_new, ggml_tensor * q_idx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask) const;
+    void          build_oasis_qsa_prefill_setup(
+                      ggml_context * ctx, int32_t il, int32_t start_pos, int32_t n_tokens, int32_t q_tile, int32_t n_tiles,
+                      ggml_tensor * pooled_new, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * q_idx,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v) const;
+    ggml_tensor * build_oasis_qsa_prefill_tile_prepare(
+                      ggml_context * ctx, int32_t il, int32_t tile_idx, int32_t tile_offset, int32_t tile_tokens, bool is_last_tile,
+                      ggml_tensor * q_idx_tile, ggml_tensor * prefill_k, ggml_tensor * prefill_v, ggml_tensor * prev_tile_out,
+                      ggml_tensor ** out_kv_rows = nullptr) const;
+    ggml_tensor * build_oasis_qsa_prefill_commit(
+                      ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * prefill_k, ggml_tensor * prefill_v) const;
+
+    //
+    // preparation API
+    //
+
+    // find places for the provided ubatches in the cache, returns the slot infos
+    // return empty vector on failure
+    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+
+    bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+
+    // find a slot of kv cells that can hold the ubatch
+    // if cont == true, then the slot must be continuous
+    // return empty slot_info on failure
+    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+
+    // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+
+    //
+    // input API
+    //
+
+    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+
+    std::vector<ggml_tensor *> get_k_rot() const;
+    std::vector<ggml_tensor *> get_v_rot() const;
+
+    void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+    void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
+
+    void set_input_k_shift(ggml_tensor * dst) const;
+
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
+    // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
+    //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
+    //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
+    //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
+    //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // true if llama_kv_cell_ext holds information that has to survive a state save/restore
+    bool has_cell_ext() const;
+
+    // for every token of the ubatch, the ids of the n tokens that precede it in its sequence
+    // example for M-RoPE image case: tokens A B X X X C, where X is a 3-token image at pos 2 spanning positions 2..4:
+    //   tok: A B X X X C
+    //   pos: 0 1 2 2 2 5
+    //   prev, n=2: A -> [NULL, NULL], B -> [NULL, A], 3rd X -> [X, X], C -> [X, X]
+    // note: used by n-gram input embeddings
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+private:
+    const llama_model & model;
+    const llama_hparams & hparams;
+
+    struct kv_layer {
+        // layer index in the model
+        // note: can be different from the layer index in the KV cache
+        uint32_t il;
+
+        ggml_tensor * k;
+        ggml_tensor * v;
+
+        ggml_tensor * k_scale;
+        ggml_tensor * v_scale;
+
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+
+        ggml_tensor * k_rot = nullptr;
+        ggml_tensor * v_rot = nullptr;
+    };
+
+    bool v_trans = true;  // the value tensor is transposed
+
+    const uint32_t n_seq_max = 1;
+    const uint32_t n_stream  = 1;
+
+    // SWA
+    const uint32_t n_swa = 0;
+
+    const bool is_indexer = false;
+
+    // env: LLAMA_ATTN_ROT_DISABLE
+    uint32_t n_rot_k = 0;
+    uint32_t n_rot_v = 0;
+
+    // if all layers participating in the cache have constant head size, the value is stored here
+    // otherwise the value is -1
+    int32_t n_embd_head_k_all = 0;
+    int32_t n_embd_head_v_all = 0;
+
+    // pre-computed hadamard martrices
+    std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
+
+    // keep constants separate from mutable KV buffers
+    llama_memory_bufs attn_rot_bufs;
+
+    void init_rotation(const char * name_tag);
+
+    // env: LLAMA_KV_CACHE_DEBUG
+    int debug = 0;
+
+    // this is the SWA type of the cache - not to be confused with the model SWA type
+    const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // ggml contexts for the KV cache along with the allocated backend buffers:
+    llama_memory_bufs ctxs_bufs;
+
+    // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
+    // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+    std::vector<uint32_t> v_heads;
+
+    // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
+    llama_kv_cache * other;
+
+    std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
+
+    llama_kv_cells_vec & v_cells;
+
+    // maps from a sequence id to a stream id
+    std::vector<uint32_t> seq_to_stream;
+
+    // pending stream copies that will be applied during the next update
+    stream_copy_info sc_info;
+
+    std::vector<kv_layer> layers;
+
+    // model layer id -> KV cache layer id
+    std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // OasisKV runtime state (active only when --oasiskv is enabled)
+    struct oasis_dev_pool {
+        int32_t                    device_id = -1;      // backend-local index (CUDA/ROCm ordinal)
+        ggml_backend_dev_t         dev       = nullptr; // owning backend device (pool group key)
+        std::string                dev_name;            // ggml_backend_dev_name(dev): CUDA0 / ROCm0 / MTL0 ...
+        bool                       no_alloc  = false;
+        ggml_backend_buffer_type_t buft      = nullptr;
+        const ggml_oasiskv_api   * api       = nullptr;
+        void                     * pool      = nullptr;
+        ggml_oasiskv_config        cfg{};
+        std::vector<int32_t>       layer_kv_source;
+        ggml_oasiskv_footprint     footprint{};
+        ggml_backend_buffer_ptr    dummy_buf;
+        ggml_backend_buffer_ptr    scratch_k_buf;
+        ggml_backend_buffer_ptr    scratch_v_buf;
+        ggml_backend_buffer_ptr    scratch_mask_buf;
+        void                     * scratch_k_ptr      = nullptr;
+        void                     * scratch_v_ptr      = nullptr;
+        void                     * scratch_mask_ptr   = nullptr;
+        int32_t                    scratch_cap_tokens    = 0;
+        size_t                     scratch_mask_bytes    = 0;
+        bool                       scratch_release_dirty = false;
+        ggml_backend_buffer_ptr    gather_k_buf;
+        ggml_backend_buffer_ptr    gather_v_buf;
+        ggml_backend_buffer_ptr    gather_mask_buf;
+        ggml_backend_buffer_ptr    gather_rel_pos_buf;
+        void                     * gather_k_ptr       = nullptr;
+        void                     * gather_v_ptr       = nullptr;
+        void                     * gather_mask_ptr    = nullptr;
+        void                     * gather_rel_pos_ptr = nullptr;
+        ggml_backend_buffer_ptr    verify_k_buf;
+        ggml_backend_buffer_ptr    verify_v_buf;
+        ggml_backend_buffer_ptr    verify_mask_buf;
+        ggml_backend_buffer_ptr    verify_rel_pos_buf;
+        void                     * verify_k_ptr       = nullptr;
+        void                     * verify_v_ptr       = nullptr;
+        void                     * verify_mask_ptr    = nullptr;
+        void                     * verify_rel_pos_ptr = nullptr;
+        int32_t                    verify_cap_slots   = 0;
+        int32_t                    verify_cap_k       = 0;
+        int32_t                    verify_cap_n_kv    = 0;
+        // Native QSA (Path 2b) scratch wrappers
+        ggml_backend_buffer_ptr    qsa_raw_buf;
+        ggml_backend_buffer_ptr    qsa_pos_buf;
+        void                     * qsa_raw_ptr        = nullptr;
+        void                     * qsa_pos_ptr        = nullptr;
+        int32_t                    qsa_io_cap_new     = 0;
+        ggml_backend_buffer_ptr    scratch_kv_rows_buf;
+        void                     * scratch_kv_rows_ptr = nullptr;
+        int32_t                    qsa_pf_kv_rows_cols = 0;
+        int32_t                    qsa_pf_cap_tokens  = 0;
+        int32_t                    qsa_pf_cap_q_tile  = 0;
+        int32_t                    qsa_pf_cap_kv_len  = 0;
+        int32_t                    qsa_pf_p_cap       = 0;
+
+        oasis_dev_pool() = default;
+        oasis_dev_pool(const oasis_dev_pool &) = delete;
+        oasis_dev_pool & operator=(const oasis_dev_pool &) = delete;
+
+        ~oasis_dev_pool() {
+            verify_k_buf.reset();
+            verify_v_buf.reset();
+            verify_mask_buf.reset();
+            verify_rel_pos_buf.reset();
+            gather_k_buf.reset();
+            gather_v_buf.reset();
+            gather_mask_buf.reset();
+            gather_rel_pos_buf.reset();
+            scratch_k_buf.reset();
+            scratch_v_buf.reset();
+            scratch_mask_buf.reset();
+            scratch_kv_rows_buf.reset();
+            qsa_raw_buf.reset();
+            qsa_pos_buf.reset();
+            dummy_buf.reset();
+            scratch_kv_rows_ptr = nullptr;
+            qsa_pf_kv_rows_cols = 0;
+            qsa_raw_ptr        = nullptr;
+            qsa_pos_ptr        = nullptr;
+            qsa_io_cap_new     = 0;
+            qsa_pf_cap_tokens  = 0;
+            qsa_pf_cap_q_tile  = 0;
+            qsa_pf_cap_kv_len  = 0;
+            qsa_pf_p_cap       = 0;
+            verify_k_ptr       = nullptr;
+            verify_v_ptr       = nullptr;
+            verify_mask_ptr    = nullptr;
+            verify_rel_pos_ptr = nullptr;
+            verify_cap_slots   = 0;
+            verify_cap_k       = 0;
+            verify_cap_n_kv    = 0;
+            gather_k_ptr       = nullptr;
+            gather_v_ptr       = nullptr;
+            gather_mask_ptr    = nullptr;
+            gather_rel_pos_ptr = nullptr;
+            scratch_k_ptr      = nullptr;
+            scratch_v_ptr      = nullptr;
+            scratch_mask_ptr   = nullptr;
+            scratch_cap_tokens    = 0;
+            scratch_mask_bytes    = 0;
+            scratch_release_dirty = false;
+            if (pool && api) {
+                api->pool_sync_bg(pool);
+                api->pool_destroy(pool);
+                pool = nullptr;
+            }
+        }
+    };
+
+    struct oasis_layer_info {
+        oasis_dev_pool * dev_pool     = nullptr;
+        int32_t          oasis_layer  = -1;
+        int32_t          kv_source_il = -1; // -1 if owner; else model layer id of source KV layer
+        ggml_tensor    * hot_k        = nullptr; // [D, W*B, H_kv, n_slots]
+        ggml_tensor    * hot_v        = nullptr; // [D, W*B, H_kv, n_slots]
+        ggml_tensor    * hot_mask     = nullptr; // [W*B, 1, 1, n_slots] F16 (shared across heads)
+        ggml_tensor    * hot_rel_pos  = nullptr; // [W*B, n_slots] I32 (optional, when n_relative_extent > 0)
+        ggml_oasiskv_op_desc desc_decode_append{};
+        ggml_oasiskv_op_desc desc_decode_append_gather{};
+        ggml_oasiskv_op_desc desc_decode_lookahead{};
+        ggml_oasiskv_op_desc desc_prefill_materialize{};
+        ggml_oasiskv_op_desc desc_prefill_mask{};
+        ggml_oasiskv_op_desc desc_prefill_rel_pos{};
+        ggml_oasiskv_op_desc desc_prefill_commit{};
+        ggml_oasiskv_op_desc desc_verify_prepare{};
+        ggml_oasiskv_op_desc desc_verify_commit{};
+        // Native QSA (Path 2b) op descriptors
+        ggml_oasiskv_op_desc desc_qsa_pool_raw_mean{};
+        ggml_oasiskv_op_desc desc_qsa_decode_prepare{};
+        ggml_oasiskv_op_desc desc_qsa_decode_prepare_gather{};
+        ggml_oasiskv_op_desc desc_qsa_verify_prepare{};
+        ggml_oasiskv_op_desc desc_qsa_prefill_setup{};
+        ggml_oasiskv_op_desc desc_qsa_prefill_commit{};
+        mutable std::vector<ggml_oasiskv_op_desc> desc_qsa_prefill_tiles;
+    };
+
+    bool                                               oasis_enabled            = false;
+    bool                                               oasis_qsa_enabled        = false;
+    int32_t                                            oasis_qsa_q_tile         = 32;
+    int32_t                                            oasis_qsa_p_cap          = 16384;
+    int32_t                                            oasis_qsa_kpool          = 4;
+    int32_t                                            oasis_hot_kv_len         = 0;
+    mutable bool                                       oasis_batch_allow_verify = true;
+    mutable bool                                       oasis_graph_valid      = false;
+    mutable int32_t                                    oasis_graph_mode       = 0;  // 0 = prefill/none, 1 = decode, 2 = verify
+    mutable int32_t                                    oasis_graph_n_tokens   = 0;
+    mutable int32_t                                    oasis_graph_verify_b   = 0;
+    mutable int32_t                                    oasis_graph_verify_k   = 0;
+    mutable bool                                       oasis_graph_causal     = true;
+    mutable bool                                       oasis_graph_contiguous = true;
+    mutable int32_t                                    oasis_graph_start_slot = 0;
+    mutable ggml_oasiskv_step_state                    oasis_step{};
+    std::vector<std::unique_ptr<oasis_dev_pool>>       oasis_pools;
+    mutable std::vector<uint8_t>                       oasis_slot_poisoned;
+    mutable std::vector<uint8_t>                       oasis_slot_needs_prime;
+    mutable bool                                       oasis_ubatch_has_more = false;
+    mutable bool                                       oasis_pf_last_out        = false; // current prefill ubatch outputs its last token
+    mutable bool                                       oasis_pf_release_pending = false;
+    std::unordered_map<int32_t, std::unique_ptr<oasis_layer_info>> oasis_layers;
+    std::vector<ggml_context_ptr>                      oasis_ctxs;
+    std::vector<ggml_backend_buffer_ptr>               oasis_ext_bufs;
+
+    void erase_seq_cells(llama_seq_id seq_id);
+    bool oasis_release_pool_prefill_scratch(oasis_dev_pool * dp) const;
+    bool oasis_reset_all();
+    bool oasis_reset_slot(int32_t slot_id);
+    bool oasis_truncate_slot(int32_t slot_id, int32_t new_seq_len, int32_t old_seq_len = -1);
+    bool oasis_copy_slot(int32_t src_slot, int32_t dst_slot, int32_t max_copy_len);
+
+    size_t total_size() const;
+
+    size_t size_k_bytes() const;
+    size_t size_v_bytes() const;
+
+    ggml_tensor * build_rope_shift(
+            const llama_cparams & cparams,
+                   ggml_context * ctx,
+                    ggml_tensor * k,
+                    ggml_tensor * shift,
+                    ggml_tensor * rot,
+                       uint32_t   il) const;
+
+    ggml_cgraph * build_graph_shift(
+               llm_graph_result * res,
+                  llama_context * lctx) const;
+
+    struct cell_ranges_t {
+        uint32_t strm;
+
+        std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
+    };
+
+    void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
+    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
+
+    // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, llama_seq_id dest_seq_id = -1);
+
+    void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+};
+
+class llama_kv_cache_context : public llama_memory_context_i {
+public:
+    // some shorthands
+    using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
+    using stream_copy_info = llama_kv_cache::stream_copy_info;
+
+    // used for errors
+    llama_kv_cache_context(llama_memory_status status);
+
+    // used to create a full-cache context
+    llama_kv_cache_context(
+            llama_kv_cache * kv);
+
+    // used to create an update context
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            llama_context * lctx,
+            bool do_shift,
+            stream_copy_info sc_info);
+
+    // used to create a batch processing context from a batch
+    llama_kv_cache_context(
+            llama_kv_cache * kv,
+            slot_info_vec_t sinfos,
+            std::vector<llama_ubatch> ubatches);
+
+    virtual ~llama_kv_cache_context();
+
+    //
+    // llama_memory_context_i
+    //
+
+    bool next()  override;
+    bool apply() override;
+    void on_ubatch_committed() override;
+
+    llama_memory_status  get_status() const override;
+    const llama_ubatch & get_ubatch() const override;
+
+    //
+    // llama_kv_cache_context specific API
+    //
+
+    uint32_t get_n_kv() const;
+    uint32_t get_n_kv_rows() const;
+
+    ggml_type type_k() const;
+    ggml_type type_v() const;
+
+    // get views of the current state of the cache
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    ggml_tensor * get_k_scale(int32_t il) const;
+    ggml_tensor * get_v_scale(int32_t il) const;
+
+    // store k_cur and v_cur in the cache based on the provided head location
+    // note: the heads in k_cur and v_cur should be laid out contiguously in memory
+    //   - k_cur  [n_embd_head_k, n_head_k, n_tokens]
+    //   - k_idxs [n_tokens]
+    //   - v_cur  [n_embd_head_v, n_head_v, n_tokens]
+    //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
+    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+
+    // OasisKV integration forwarding
+    bool    is_oasis_enabled() const;
+    bool    is_oasis_qsa_enabled() const;
+    int32_t get_oasis_qsa_q_tile(int32_t start_pos = -1, int32_t n_tokens = 0) const;
+    bool    is_oasis_layer(int32_t il) const;
+    bool    is_oasis_shared_layer(int32_t il) const;
+    int32_t get_oasis_hot_kv_len() const;
+    bool    is_oasis_decode_ubatch(const llama_ubatch & ubatch) const;
+    bool    is_oasis_verify_ubatch(const llama_ubatch & ubatch) const;
+    bool    is_oasis_reserve() const { return is_reserve; }
+    bool    can_reuse_oasis_graph(const llama_ubatch & ubatch, bool causal_attn, bool embeddings) const;
+    void    record_oasis_graph(const llama_ubatch & ubatch, int32_t mode, bool causal_attn) const;
+    void    set_oasis_step(const llama_ubatch * ubatch, bool causal_attn) const;
+    int32_t get_oasis_ubatch_start_pos(const llama_ubatch & ubatch) const;
+
+    ggml_tensor * get_oasis_hot_k(int32_t il) const;
+    ggml_tensor * get_oasis_hot_v(int32_t il) const;
+    ggml_tensor * get_oasis_hot_rel_pos(int32_t il) const;
+    void          build_oasis_decode_append(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask, ggml_tensor ** out_rel_pos) const;
+    ggml_tensor * build_oasis_decode_lookahead(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur) const;
+    void          build_oasis_verify_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask, ggml_tensor ** out_rel_pos) const;
+    ggml_tensor * build_oasis_verify_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
+    void          build_oasis_prefill_materialize(ggml_context * ctx, int32_t il, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, int64_t total_kv_len, ggml_tensor ** out_k, ggml_tensor ** out_v) const;
+    ggml_tensor * build_oasis_prefill_mask(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
+    ggml_tensor * build_oasis_prefill_rel_pos(ggml_context * ctx, int32_t il, ggml_tensor * k_mat, int64_t n_tokens, int64_t total_kv_len) const;
+    ggml_tensor * build_oasis_prefill_commit(ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur) const;
+
+    // Native QSA (Path 2b) graph builders
+    void          build_oasis_qsa_pool_raw_mean(
+                      ggml_context * ctx, int32_t il, int32_t n_new_cap,
+                      ggml_tensor * k_raw, ggml_tensor * inp_pos,
+                      ggml_tensor ** out_pooled_raw, ggml_tensor ** out_new_pool_pos) const;
+    void          build_oasis_qsa_decode_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * pooled_new, ggml_tensor * q_idx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask) const;
+    void          build_oasis_qsa_verify_prepare(
+                      ggml_context * ctx, int32_t il, const llama_ubatch & ubatch,
+                      ggml_tensor * pooled_new, ggml_tensor * q_idx, ggml_tensor * k_cur, ggml_tensor * v_cur,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v, ggml_tensor ** out_mask) const;
+    void          build_oasis_qsa_prefill_setup(
+                      ggml_context * ctx, int32_t il, int32_t start_pos, int32_t n_tokens, int32_t q_tile, int32_t n_tiles,
+                      ggml_tensor * pooled_new, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * q_idx,
+                      ggml_tensor ** out_k, ggml_tensor ** out_v) const;
+    ggml_tensor * build_oasis_qsa_prefill_tile_prepare(
+                      ggml_context * ctx, int32_t il, int32_t tile_idx, int32_t tile_offset, int32_t tile_tokens, bool is_last_tile,
+                      ggml_tensor * q_idx_tile, ggml_tensor * prefill_k, ggml_tensor * prefill_v, ggml_tensor * prev_tile_out,
+                      ggml_tensor ** out_kv_rows = nullptr) const;
+    ggml_tensor * build_oasis_qsa_prefill_commit(
+                      ggml_context * ctx, int32_t il, ggml_tensor * attn_out, ggml_tensor * prefill_k, ggml_tensor * prefill_v) const;
+
+    // create destination indices for each head of the current batch for where it would be written in the KV cache
+    // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
+    //   helps understand the implementation logic of cpy_k and cpy_v
+    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+
+    std::vector<ggml_tensor *> get_k_rot() const;
+    std::vector<ggml_tensor *> get_v_rot() const;
+
+    void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    void set_input_k_shift   (ggml_tensor * dst) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, uint32_t kpool) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // see llama_kv_cache::get_prev_tokens()
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+private:
+    llama_memory_status status;
+
+    llama_kv_cache * kv;
+    llama_context * lctx;
+
+    //
+    // update context
+    //
+
+    bool do_shift = false;
+    bool is_reserve = false;
+
+    stream_copy_info sc_info;
+
+    //
+    // batch processing context
+    //
+
+    // the index of the cur ubatch to process
+    size_t i_cur = 0;
+
+    slot_info_vec_t sinfos;
+
+    std::vector<llama_ubatch> ubatches;
+
+    //
+    // data needed for building the compute graph for the current ubatch:
+    //
+
+    // a heuristic, to avoid attending the full cache if it is not yet utilized
+    // as the cache gets filled, the benefit from this heuristic disappears
+    int32_t n_kv;
+
+    // see llama_kv_cache::get_n_kv_rows
+    uint32_t n_kv_rows = 0;
+};
